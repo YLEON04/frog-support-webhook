@@ -2246,7 +2246,7 @@
           <button class="preset-btn" onclick="setPreset('thisMonth')">Este mes</button>
           <button class="preset-btn" onclick="setPreset('allTime')">Todo</button>
         </div>
-        <button class="refresh-btn" onclick="loadData()">Actualizar</button>
+        <button class="refresh-btn" onclick="actualizarAhora()">Actualizar</button>
       </div>
 
     </header>
@@ -2341,6 +2341,10 @@
           </div>
         </div>
         <div id="cargaTable" class="performance-table"></div>
+        <div class="sla-block" style="margin-top:20px;">
+          <h3>Tiempo en CAU por ticket <span class="analysis-info">Horas hábiles desde que el ticket entró a CAU · estancado = rebasó su meta del contrato (Stopper 4 h · Issue 24 h · Nice To Have 72 h)</span></h3>
+          <div id="cargaEstancados"></div>
+        </div>
       </div>
     </div>
 
@@ -3232,8 +3236,9 @@
             labels: agentes.map(a => a.agent),
             datasets: [
               { label: 'En CAU (requiere acción)', data: agentes.map(a => a.cau), backgroundColor: '#C8434B', borderRadius: 4 },
-              { label: 'En otras áreas', data: agentes.map(a => a.otras), backgroundColor: '#7F7AB8', borderRadius: 4 },
-              { label: 'Con cliente', data: agentes.map(a => a.cliente), backgroundColor: '#3C9A6E', borderRadius: 4 }
+              { label: 'Validación / programación', data: agentes.map(a => a.otras), backgroundColor: '#7F7AB8', borderRadius: 4 },
+              { label: 'Con cliente (no suma)', data: agentes.map(a => a.cliente), backgroundColor: '#D6D4EC', borderRadius: 4 },
+              { label: 'En consultoría (no suma)', data: agentes.map(a => a.consultoria), backgroundColor: '#C9C9C9', borderRadius: 4 }
             ]
           },
           options: {
@@ -3246,7 +3251,8 @@
                 callbacks: {
                   afterBody: (items) => {
                     const a = agentes[items[0].dataIndex];
-                    return ['', `⚖️ Carga: ${a.puntos} pts`, `🚨 Stoppers: ${a.stoppers}`, `⏰ Con rezago: ${a.rezagados}`];
+                    return ['', `⚖️ Carga: ${a.puntos} pts`, `🚨 Stoppers: ${a.stoppers}`, `⏰ Con rezago: ${a.rezagados}`,
+                      `🐢 Estancados en CAU: ${a.estancados} de ${a.cau}`, `⌛ Promedio en CAU: ${a.promedioHorasCAU === null ? '-' : a.promedioHorasCAU + ' h háb.'}`];
                   }
                 }
               }
@@ -3268,22 +3274,46 @@
         const colorCarga = (p) => p / maxPuntos <= 0.4 ? '#3C9A6E' : (p / maxPuntos <= 0.75 ? '#E0A33B' : '#C8434B');
         const p = data.pesos;
 
-        let html = '<table><thead><tr><th>Agente</th><th>Carga</th><th>En CAU</th><th>Otras áreas</th><th>Con cliente</th><th>Stoppers</th><th>Con rezago</th></tr></thead><tbody>';
-        agentes.forEach((a, i) => {
+        const hh = (h) => h === null || h === undefined ? '-' : (h < 1 ? `${Math.round(h * 60)} min` : `${h} h`);
+        let html = '<table><thead><tr><th>Agente</th><th>Carga</th><th>En CAU</th><th>Estancados en CAU</th><th>Promedio en CAU</th><th>Más antiguo</th><th>Valid./program.</th><th>Con cliente</th><th>Consultoría</th><th>Stoppers</th><th>Con rezago</th></tr></thead><tbody>';
+        agentes.forEach((a) => {
           const ancho = Math.max(6, Math.round((a.puntos / maxPuntos) * 100));
+          // Alerta: la mitad o más de sus tickets en CAU ya rebasaron su meta
+          const alerta = a.cau >= 2 && a.pctEstancados >= 50;
           html += `
             <tr>
-              <td><strong>${a.agent === data.sugerido ? '✅ ' : ''}${a.agent}</strong>${a.asignable ? '' : ' <span style="color:#999;font-size:11px;">(no se sugiere)</span>'}</td>
+              <td><strong>${a.agent === data.sugerido ? '✅ ' : ''}${a.agent}</strong>${a.asignable ? '' : ' <span style="color:#999;font-size:11px;">(no se sugiere)</span>'}
+                ${alerta ? '<br><span class="sla-chip vencido">Revisar: tickets detenidos en CAU</span>' : ''}</td>
               <td style="text-align:left;"><span class="load-bar" style="width:${ancho}px;background:${colorCarga(a.puntos)};"></span>${a.puntos} pts</td>
               <td>${a.cau}</td>
+              <td class="${a.estancados ? 'perf-bad' : 'perf-good'}">${a.estancados}${a.cau ? ` <small>(${a.pctEstancados}%)</small>` : ''}</td>
+              <td class="sla-time">${hh(a.promedioHorasCAU)}</td>
+              <td class="sla-time">${a.cau ? hh(a.horasCAUmax) : '-'}</td>
               <td>${a.otras}</td>
-              <td>${a.cliente}</td>
+              <td style="color:var(--gris)">${a.cliente}</td>
+              <td style="color:var(--gris)">${a.consultoria}</td>
               <td class="${a.stoppers > 0 ? 'perf-bad' : ''}">${a.stoppers}</td>
               <td class="${a.rezagados > 0 ? 'perf-bad' : ''}">${a.rezagados}</td>
             </tr>`;
         });
         html += '</tbody></table>';
-        html += `<p class="perf-note">Carga = ticket en CAU ${p.cau} pt · en otras áreas ${p.otras} pt · con cliente ${p.cliente} pt · +${p.stopper} si es Stopper · +${p.rezago} si tiene rezago. Es la foto de hoy (no depende del filtro de fechas). Clic en una barra para ver sus tickets en la tabla.</p>`;
+        html += `<p class="perf-note">Carga = ticket en CAU o sin asignar ${p.cau} pt · validación, programación o ventas ${p.otras} pt · <strong>con cliente y en consultoría no suman</strong> (no los está trabajando el agente) · +${p.stopper} si es Stopper · +${p.rezago} si tiene rezago. Es la foto de hoy. Clic en una barra para ver sus tickets en la tabla.</p>`;
+
+        // Tickets en CAU con su tiempo (estancados primero)
+        const enCAU = data.ticketsEnCAU || [];
+        document.getElementById('cargaEstancados').innerHTML = enCAU.length
+          ? `<table><thead><tr><th>Ticket</th><th>Asunto</th><th>Instancia</th><th>Agente</th><th>Impacto</th><th>En CAU</th><th>Meta</th><th>Situación</th></tr></thead><tbody>${enCAU.map(t => `
+              <tr onclick="openTimeline(${t.id})">
+                <td class="ticket-id"><a class="sc-link" href="${scTicketLink(t.id)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">#${t.id} ↗</a></td>
+                <td>${escapeHtml(t.subject)}</td><td>${escapeHtml(t.instance)}</td><td>${escapeHtml(t.agentes.join(', '))}</td>
+                <td>${escapeHtml(t.impacto)}</td>
+                <td class="sla-time">${hh(t.horasEnCAU)}${t.sinHistorico ? ' <small title="Sin histórico de estados: se cuenta desde la creación">*</small>' : ''}</td>
+                <td class="sla-time">${t.meta} h</td>
+                <td>${t.estancado
+                  ? `<span class="sla-chip vencido">Estancado +${hh(Math.round((t.horasEnCAU - t.meta) * 10) / 10)}</span>`
+                  : (t.horasEnCAU >= t.meta * 0.75 ? '<span class="sla-chip riesgo">Por vencer</span>' : '<span class="sla-chip tiempo">En tiempo</span>')}</td>
+              </tr>`).join('')}</tbody></table>`
+          : emptyState('Nada en CAU', 'Ningún agente tiene tickets en CAU en este momento.');
         document.getElementById('cargaTable').innerHTML = html;
 
       } catch (error) {
@@ -4328,6 +4358,12 @@
       document.getElementById('errorAlert').classList.remove('show');
     }
 
+    // Botón Actualizar: vacía la caché del servidor y recarga (para ver cambios hechos directo en Supabase)
+    async function actualizarAhora() {
+      try { await fetch('/api/cache/limpiar', { method: 'POST' }); } catch (e) { /* si falla, igual recarga */ }
+      loadData();
+    }
+
     // Recarga automática cada 5 minutos, SOLO si la pestaña está a la vista.
     // (Antes era cada 30 s siempre: una pestaña olvidada hacía ~1,200 recargas al día
     //  y agotaba la cuota de transferencia de Supabase.)
@@ -4346,4 +4382,4 @@
     });
   </script>
 </body>
-</html>
+</html>

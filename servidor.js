@@ -989,9 +989,17 @@ app.get('/api/impacto-por-instancia', async (req, res) => {
 //   Otras áreas (validación, programación, etc.) → 0.5 (seguimiento)
 //   Con cliente → 0.25 (esperando respuesta)
 //   Extra: +1.0 si es Stopper, +0.5 si tiene rezago
-const PESOS_CARGA = { cau: 1, espera: 1, otras: 0.5, cliente: 0.25, stopper: 1, rezago: 0.5 };
+// Carga de trabajo: solo pesa lo que el agente está trabajando.
+//   En CAU / Sin asignar → 1 · En validación, programación, ventas → 0.5
+//   Con cliente y En consultoría → 0 (no los está trabajando el agente; se muestran solo como dato)
+//   Extra: +1 si es Stopper, +0.5 si tiene rezago (solo en tickets que sí suman carga)
+const PESOS_CARGA = { cau: 1, espera: 1, otras: 0.5, cliente: 0, consultoria: 0, stopper: 1, rezago: 0.5 };
 // Agentes que se muestran pero no se sugieren para asignar (la líder que asigna)
 const NO_SUGERIR = ['3']; // Yazmin León
+// Un ticket está "estancado en CAU" si lleva en CAU (horas hábiles, desde que entró por última vez)
+// más que su meta de resolución del contrato: Stopper 4 h · Issue 24 h · Nice To Have 72 h.
+// Nueva funcionalidad (sin SLA) se marca a partir de 72 h hábiles.
+const ESTANCADO_SIN_SLA_HORAS = 72;
 
 app.get('/api/carga-agentes', async (req, res) => {
   try {
@@ -1004,20 +1012,21 @@ app.get('/api/carga-agentes', async (req, res) => {
       carga[a.agent_id.toString()] = {
         agent: a.agent_name,
         asignable: !NO_SUGERIR.includes(a.agent_id.toString()),
-        cau: 0, otras: 0, cliente: 0,
+        cau: 0, otras: 0, consultoria: 0, cliente: 0,
         stoppers: 0, rezagados: 0,
-        abiertos: 0, puntos: 0
+        abiertos: 0, puntos: 0,
+        estancados: 0, horasCAUtotal: 0, horasCAUmax: 0
       };
     });
 
-    const stopperResult = await pool.query(`SELECT id, name FROM sc_impacts`);
-    const stopperIds = stopperResult.rows
-      .filter(r => normalizeTxt(r.name) === 'stopper')
-      .map(r => r.id.toString());
+    const impactosResult = await pool.query('SELECT id, name, sort_order FROM sc_impacts');
+    const impactoPorId = {};
+    impactosResult.rows.forEach(r => { impactoPorId[r.id.toString()] = r; });
 
     const result = await pool.query(`
       SELECT DISTINCT ON (t.ticket_id)
-        t.ticket_id, t.assigned_agent, t.cust_41, s.status_name_es
+        t.ticket_id, t.subject, t.cust_26, t.assigned_agent, t.cust_41, t.date_created, t.date_updated,
+        s.status_name_es
       FROM support_candy_tickets t
       LEFT JOIN sc_statuses s ON t.status = s.status_id
       WHERE t.status IS NOT NULL
@@ -1027,39 +1036,89 @@ app.get('/api/carga-agentes', async (req, res) => {
       ORDER BY t.ticket_id, t.date_updated DESC
     `);
 
-    // Tickets con rezago (misma lógica que la pestaña de Rezago)
+    // Desde cuándo está cada ticket en su estado actual (último cambio de estado registrado)
+    const ids = result.rows.map(r => r.ticket_id);
+    const ultimoCambio = {};
+    if (ids.length) {
+      const hist = await pool.query(`
+        SELECT DISTINCT ON (ticket_id) ticket_id, changed_at
+        FROM ticket_state_history
+        WHERE ticket_id = ANY($1)
+        ORDER BY ticket_id, changed_at DESC
+      `, [ids]);
+      hist.rows.forEach(h => { ultimoCambio[h.ticket_id] = h.changed_at; });
+    }
+
     const rezagados = await calcularRezagados();
     const rezagoIds = new Set(rezagados.map(t => t.id.toString()));
+    const now = new Date();
+    const ticketsEnCAU = [];
 
     result.rows.forEach(t => {
       const grupo = grupoEstado(t.status_name_es);
-      const grupoCarga = grupo === 'espera' ? 'cau' : grupo;
-      if (!['cau', 'otras', 'cliente'].includes(grupoCarga)) return;
+      if (grupo === 'cerrado') return;
+      const esConsultoria = normalizeTxt(t.status_name_es) === 'en consultoria';
+      const tipo = grupo === 'espera' ? 'cau' : (esConsultoria ? 'consultoria' : grupo);
 
-      const impactos = (t.cust_41 || '').toString().split(/[^0-9]+/).filter(v => v !== '');
-      const esStopper = impactos.some(id => stopperIds.includes(id));
+      const imps = (t.cust_41 || '').toString().split(/[^0-9]+/).filter(Boolean)
+        .map(id => impactoPorId[id]).filter(Boolean).sort((a, b) => a.sort_order - b.sort_order);
+      const impacto = imps[0] ? imps[0].name : 'Issue';
+      const esStopper = normalizeTxt(impacto) === 'stopper';
       const conRezago = rezagoIds.has(t.ticket_id.toString());
+      const sumaCarga = PESOS_CARGA[tipo] > 0;
 
-      const ids = (t.assigned_agent || '').toString().split('|').map(v => v.trim());
-      ids.filter(id => carga[id]).forEach(id => {
+      // Tiempo en CAU (solo tickets en CAU): horas hábiles desde que entró al estado actual
+      let horasEnCAU = null, meta = null, estancado = false;
+      if (grupo === 'cau') {
+        const desde = ultimoCambio[t.ticket_id] || t.date_created;
+        horasEnCAU = Math.round(horasHabiles(new Date(desde), now) * 10) / 10;
+        const clave = normalizeTxt(impacto);
+        meta = Object.prototype.hasOwnProperty.call(SLA_RESOLUCION_HORAS, clave) ? SLA_RESOLUCION_HORAS[clave] : 24;
+        if (meta === null) meta = ESTANCADO_SIN_SLA_HORAS;
+        estancado = horasEnCAU > meta;
+      }
+
+      const agIds = (t.assigned_agent || '').toString().split('|').map(v => v.trim()).filter(id => carga[id]);
+      agIds.forEach(id => {
         const c = carga[id];
-        c[grupoCarga]++;
+        c[tipo]++;
         c.abiertos++;
-        c.puntos += PESOS_CARGA[grupoCarga];
-        if (esStopper) { c.stoppers++; c.puntos += PESOS_CARGA.stopper; }
-        if (conRezago) { c.rezagados++; c.puntos += PESOS_CARGA.rezago; }
+        c.puntos += PESOS_CARGA[tipo];
+        if (sumaCarga && esStopper) { c.stoppers++; c.puntos += PESOS_CARGA.stopper; }
+        if (sumaCarga && conRezago) { c.rezagados++; c.puntos += PESOS_CARGA.rezago; }
+        if (horasEnCAU !== null) {
+          c.horasCAUtotal += horasEnCAU;
+          c.horasCAUmax = Math.max(c.horasCAUmax, horasEnCAU);
+          if (estancado) c.estancados++;
+        }
       });
+
+      if (grupo === 'cau' && agIds.length) {
+        ticketsEnCAU.push({
+          id: t.ticket_id, subject: t.subject || '', instance: t.cust_26 || '-',
+          impacto, horasEnCAU, meta, estancado, sinHistorico: !ultimoCambio[t.ticket_id],
+          agentes: agIds.map(id => carga[id].agent)
+        });
+      }
     });
 
     const agentes = Object.values(carga)
-      .map(c => ({ ...c, puntos: Math.round(c.puntos * 100) / 100 }))
+      .map(c => ({
+        ...c,
+        puntos: Math.round(c.puntos * 100) / 100,
+        promedioHorasCAU: c.cau ? Math.round((c.horasCAUtotal / c.cau) * 10) / 10 : null,
+        horasCAUmax: Math.round(c.horasCAUmax * 10) / 10,
+        // % de sus tickets en CAU que ya pasaron su meta
+        pctEstancados: c.cau ? Math.round((c.estancados / c.cau) * 100) : 0
+      }))
       .sort((a, b) => (b.asignable - a.asignable) || (a.puntos - b.puntos) || (a.cau - b.cau));
 
     const primero = agentes.find(a => a.asignable);
     res.json({
       sugerido: primero ? primero.agent : null,
       pesos: PESOS_CARGA,
-      agentes
+      agentes,
+      ticketsEnCAU: ticketsEnCAU.sort((a, b) => (b.estancado - a.estancado) || (b.horasEnCAU / b.meta - a.horasEnCAU / a.meta))
     });
 
   } catch (error) {
@@ -2065,4 +2124,4 @@ app.get('/health', (req, res) => {
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`🚀 Servidor corriendo en puerto ${PORT}`);
-});
+});
