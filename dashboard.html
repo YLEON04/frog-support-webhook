@@ -2345,6 +2345,10 @@
           <h3>Tiempo en CAU por ticket <span class="analysis-info">Horas hábiles desde que el ticket entró a CAU · estancado = rebasó su meta del contrato (Stopper 4 h · Issue 24 h · Nice To Have 72 h)</span></h3>
           <div id="cargaEstancados"></div>
         </div>
+        <div class="sla-block">
+          <h3>Tickets en programación <span class="analysis-info" id="cargaProgInfo"></span></h3>
+          <div id="cargaProgramacion"></div>
+        </div>
       </div>
     </div>
 
@@ -3237,10 +3241,11 @@
           data: {
             labels: agentes.map(a => a.agent),
             datasets: [
-              { label: 'En CAU (requiere acción)', data: agentes.map(a => a.cau), backgroundColor: '#C8434B', borderRadius: 4 },
-              { label: 'Validación / programación', data: agentes.map(a => a.otras), backgroundColor: '#7F7AB8', borderRadius: 4 },
-              { label: 'Con cliente (no suma)', data: agentes.map(a => a.cliente), backgroundColor: '#D6D4EC', borderRadius: 4 },
-              { label: 'En consultoría (no suma)', data: agentes.map(a => a.consultoria), backgroundColor: '#C9C9C9', borderRadius: 4 }
+              { label: 'En CAU (suma)', data: agentes.map(a => a.cau), backgroundColor: '#C8434B', borderRadius: 4 },
+              { label: 'Programación, posible entrega (suma)', data: agentes.map(a => a.programacionEntregada), backgroundColor: '#E0A33B', borderRadius: 4 },
+              { label: 'Programación en desarrollo (no suma)', data: agentes.map(a => a.programacion - a.programacionEntregada), backgroundColor: '#B3B0D8', borderRadius: 4 },
+              { label: 'Validación (no suma)', data: agentes.map(a => a.validacion), backgroundColor: '#D6D4EC', borderRadius: 4 },
+              { label: 'Con cliente / consultoría / ventas (no suma)', data: agentes.map(a => a.cliente + a.consultoria + a.ventas + a.otras), backgroundColor: '#D9D9D9', borderRadius: 4 }
             ]
           },
           options: {
@@ -3254,7 +3259,7 @@
                   afterBody: (items) => {
                     const a = agentes[items[0].dataIndex];
                     return ['', `⚖️ Carga: ${a.puntos} pts`, `🚨 Stoppers: ${a.stoppers}`, `⏰ Con rezago: ${a.rezagados}`,
-                      `🐢 Estancados en CAU: ${a.estancados} de ${a.cau}`, `⌛ Promedio en CAU: ${a.promedioHorasCAU === null ? '-' : a.promedioHorasCAU + ' h háb.'}`];
+                      `🐢 Estancados en CAU: ${a.estancados} de ${a.cau}`, `🛠️ Programación: ${a.programacion} (${a.programacionEntregada} posible entrega)`, `⌛ Promedio en CAU: ${a.promedioHorasCAU === null ? '-' : a.promedioHorasCAU + ' h háb.'}`];
                   }
                 }
               }
@@ -3277,7 +3282,7 @@
         const p = data.pesos;
 
         const hh = (h) => h === null || h === undefined ? '-' : (h < 1 ? `${Math.round(h * 60)} min` : `${h} h`);
-        let html = '<table><thead><tr><th>Agente</th><th>Puntaje de asignación</th><th>Carga actual</th><th>Trabajados en el periodo</th><th>Cerrados en el periodo</th><th>En CAU</th><th>Estancados en CAU</th><th>Promedio en CAU</th><th>Más antiguo</th><th>Valid./program.</th><th>Con cliente</th><th>Consultoría</th><th>Stoppers</th><th>Con rezago</th></tr></thead><tbody>';
+        let html = '<table><thead><tr><th>Agente</th><th>Puntaje de asignación</th><th>Carga actual</th><th>Trabajados en el periodo</th><th>Cerrados en el periodo</th><th>En CAU</th><th>Estancados en CAU</th><th>Promedio en CAU</th><th>Más antiguo</th><th>Programación (posible entrega)</th><th>Validación</th><th>Con cliente</th><th>Consultoría</th><th>Ventas</th><th>Stoppers</th><th>Con rezago</th></tr></thead><tbody>';
         agentes.forEach((a) => {
           const ancho = Math.max(6, Math.round((a.puntos / maxPuntos) * 100));
           // Alerta: la mitad o más de sus tickets en CAU ya rebasaron su meta
@@ -3294,16 +3299,18 @@
               <td class="${a.estancados ? 'perf-bad' : 'perf-good'}">${a.estancados}${a.cau ? ` <small>(${a.pctEstancados}%)</small>` : ''}</td>
               <td class="sla-time">${hh(a.promedioHorasCAU)}</td>
               <td class="sla-time">${a.cau ? hh(a.horasCAUmax) : '-'}</td>
-              <td>${a.otras}</td>
+              <td>${a.programacion}${a.programacionEntregada ? ` <small class="sla-warn">(${a.programacionEntregada})</small>` : ''}</td>
+              <td style="color:var(--gris)">${a.validacion}</td>
               <td style="color:var(--gris)">${a.cliente}</td>
               <td style="color:var(--gris)">${a.consultoria}</td>
+              <td style="color:var(--gris)">${a.ventas}</td>
               <td class="${a.stoppers > 0 ? 'perf-bad' : ''}">${a.stoppers}</td>
               <td class="${a.rezagados > 0 ? 'perf-bad' : ''}">${a.rezagados}</td>
             </tr>`;
         });
         html += '</tbody></table>';
         html += `<p class="perf-note"><strong>Puntaje de asignación = carga actual + ${data.pesoProduccion} × tickets trabajados en el periodo</strong> (tickets con movimiento según el filtro de fechas; si eliges "Todo", se toman los últimos 7 días). Se sugiere al de menor puntaje, para no cargar más a quien ya produjo más.</p>`;
-        html += `<p class="perf-note">Carga actual = ticket en CAU o sin asignar ${p.cau} pt · validación, programación o ventas ${p.otras} pt · <strong>con cliente y en consultoría no suman</strong> (no los está trabajando el agente) · +${p.stopper} si es Stopper · +${p.rezago} si tiene rezago. Es la foto de hoy. Clic en una barra para ver sus tickets en la tabla.</p>`;
+        html += `<p class="perf-note">Carga actual: ticket en CAU o sin asignar = 1 pt · en programación por más de ${data.umbralProgramacionHoras} h hábiles = 1 pt (posible entrega de desarrollo: el CAU valida la corrección) · <strong>en programación reciente, validación, con cliente, consultoría y ventas no suman</strong> · +1 si es Stopper · +0.5 si tiene rezago. Es la foto de hoy. Clic en una barra para ver sus tickets en la tabla.</p>`;
 
         // Tickets en CAU con su tiempo (estancados primero)
         const enCAU = data.ticketsEnCAU || [];
@@ -3320,6 +3327,22 @@
                   : (t.horasEnCAU >= t.meta * 0.75 ? '<span class="sla-chip riesgo">Por vencer</span>' : '<span class="sla-chip tiempo">En tiempo</span>')}</td>
               </tr>`).join('')}</tbody></table>`
           : emptyState('Nada en CAU', 'Ningún agente tiene tickets en CAU en este momento.');
+
+        const prog = data.ticketsProgramacion || [];
+        document.getElementById('cargaProgInfo').textContent =
+          `Horas hábiles en programación · a partir de ${data.umbralProgramacionHoras} h se toma como posible entrega y suma a la carga del agente`;
+        document.getElementById('cargaProgramacion').innerHTML = prog.length
+          ? `<table><thead><tr><th>Ticket</th><th>Asunto</th><th>Instancia</th><th>Agente</th><th>Impacto</th><th>En programación</th><th>Situación</th></tr></thead><tbody>${prog.map(t => `
+              <tr onclick="openTimeline(${t.id})">
+                <td class="ticket-id"><a class="sc-link" href="${scTicketLink(t.id)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">#${t.id} ↗</a></td>
+                <td>${escapeHtml(t.subject)}</td><td>${escapeHtml(t.instance)}</td><td>${escapeHtml(t.agentes.join(', '))}</td>
+                <td>${escapeHtml(t.impacto)}</td>
+                <td class="sla-time">${hh(t.horas)}${t.sinHistorico ? ' <small title="Sin histórico de estados: se cuenta desde la creación">*</small>' : ''}</td>
+                <td>${t.posibleEntrega
+                  ? '<span class="sla-chip riesgo">Posible entrega · validar</span>'
+                  : '<span class="sla-chip tiempo">En desarrollo</span>'}</td>
+              </tr>`).join('')}</tbody></table>`
+          : '<p class="perf-note">Ningún agente del CAU tiene tickets en programación.</p>';
         document.getElementById('cargaTable').innerHTML = html;
 
       } catch (error) {

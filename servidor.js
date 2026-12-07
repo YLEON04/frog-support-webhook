@@ -989,11 +989,32 @@ app.get('/api/impacto-por-instancia', async (req, res) => {
 //   Otras áreas (validación, programación, etc.) → 0.5 (seguimiento)
 //   Con cliente → 0.25 (esperando respuesta)
 //   Extra: +1.0 si es Stopper, +0.5 si tiene rezago
-// Carga de trabajo: solo pesa lo que el agente está trabajando.
-//   En CAU / Sin asignar → 1 · En validación, programación, ventas → 0.5
-//   Con cliente y En consultoría → 0 (no los está trabajando el agente; se muestran solo como dato)
+// Carga de trabajo: solo pesa lo que el CAU está trabajando.
+//   En CAU / Sin asignar → 1
+//   En programación → 0 mientras desarrollo lo trabaja; 1 cuando lleva más de UMBRAL_PROGRAMACION_HORAS
+//     (desarrollo entrega sin cambiar el estado, así que se toma como "probablemente entregado":
+//      el CAU tiene que validar la corrección)
+//   En validación, En ventas o negociación, En consultoría, Con cliente → 0 (no los trabaja el CAU)
 //   Extra: +1 si es Stopper, +0.5 si tiene rezago (solo en tickets que sí suman carga)
-const PESOS_CARGA = { cau: 1, espera: 1, otras: 0.5, cliente: 0, consultoria: 0, stopper: 1, rezago: 0.5 };
+const PESOS_CARGA = {
+  cau: 1, espera: 1, programacionEntregada: 1,
+  programacion: 0, validacion: 0, ventas: 0, consultoria: 0, cliente: 0, otras: 0,
+  stopper: 1, rezago: 0.5
+};
+const UMBRAL_PROGRAMACION_HORAS = 30; // 3 días hábiles (L-V 9:00 a 19:00)
+
+// Tipo de carga según el estado (por nombre)
+const tipoCarga = (statusName) => {
+  const n = normalizeTxt(statusName);
+  const g = grupoEstado(statusName);
+  if (g === 'espera' || g === 'cau') return 'cau';
+  if (g === 'cliente') return 'cliente';
+  if (n === 'en programacion') return 'programacion';
+  if (n === 'en validacion') return 'validacion';
+  if (n.startsWith('en ventas')) return 'ventas';
+  if (n === 'en consultoria') return 'consultoria';
+  return 'otras';
+};
 // Agentes que se muestran pero no se sugieren para asignar (la líder que asigna)
 const NO_SUGERIR = ['3']; // Yazmin León
 // Un ticket está "estancado en CAU" si lleva en CAU (horas hábiles, desde que entró por última vez)
@@ -1024,7 +1045,8 @@ app.get('/api/carga-agentes', async (req, res) => {
       carga[a.agent_id.toString()] = {
         agent: a.agent_name,
         asignable: !NO_SUGERIR.includes(a.agent_id.toString()),
-        cau: 0, otras: 0, consultoria: 0, cliente: 0,
+        cau: 0, programacion: 0, programacionEntregada: 0, validacion: 0, ventas: 0,
+        consultoria: 0, cliente: 0, otras: 0,
         stoppers: 0, rezagados: 0,
         abiertos: 0, puntos: 0,
         estancados: 0, horasCAUtotal: 0, horasCAUmax: 0,
@@ -1066,19 +1088,27 @@ app.get('/api/carga-agentes', async (req, res) => {
     const rezagoIds = new Set(rezagados.map(t => t.id.toString()));
     const now = new Date();
     const ticketsEnCAU = [];
+    const ticketsProgramacion = [];
 
     result.rows.forEach(t => {
       const grupo = grupoEstado(t.status_name_es);
       if (grupo === 'cerrado') return;
-      const esConsultoria = normalizeTxt(t.status_name_es) === 'en consultoria';
-      const tipo = grupo === 'espera' ? 'cau' : (esConsultoria ? 'consultoria' : grupo);
+      let tipo = tipoCarga(t.status_name_es);
+      // En programación: ¿desarrollo ya lo entregó? (más tiempo que el umbral desde que entró)
+      let horasEnProgramacion = null;
+      if (tipo === 'programacion') {
+        const desdeProg = ultimoCambio[t.ticket_id] || t.date_created;
+        horasEnProgramacion = Math.round(horasHabiles(new Date(desdeProg), now) * 10) / 10;
+      }
+      const posibleEntrega = tipo === 'programacion' && horasEnProgramacion >= UMBRAL_PROGRAMACION_HORAS;
+      const tipoPeso = posibleEntrega ? 'programacionEntregada' : tipo;
 
       const imps = (t.cust_41 || '').toString().split(/[^0-9]+/).filter(Boolean)
         .map(id => impactoPorId[id]).filter(Boolean).sort((a, b) => a.sort_order - b.sort_order);
       const impacto = imps[0] ? imps[0].name : 'Issue';
       const esStopper = normalizeTxt(impacto) === 'stopper';
       const conRezago = rezagoIds.has(t.ticket_id.toString());
-      const sumaCarga = PESOS_CARGA[tipo] > 0;
+      const sumaCarga = PESOS_CARGA[tipoPeso] > 0;
 
       // Tiempo en CAU (solo tickets en CAU): horas hábiles desde que entró al estado actual
       let horasEnCAU = null, meta = null, estancado = false;
@@ -1095,8 +1125,9 @@ app.get('/api/carga-agentes', async (req, res) => {
       agIds.forEach(id => {
         const c = carga[id];
         c[tipo]++;
+        if (posibleEntrega) c.programacionEntregada++;
         c.abiertos++;
-        c.puntos += PESOS_CARGA[tipo];
+        c.puntos += PESOS_CARGA[tipoPeso];
         if (sumaCarga && esStopper) { c.stoppers++; c.puntos += PESOS_CARGA.stopper; }
         if (sumaCarga && conRezago) { c.rezagados++; c.puntos += PESOS_CARGA.rezago; }
         if (horasEnCAU !== null) {
@@ -1105,6 +1136,14 @@ app.get('/api/carga-agentes', async (req, res) => {
           if (estancado) c.estancados++;
         }
       });
+
+      if (tipo === 'programacion' && agIds.length) {
+        ticketsProgramacion.push({
+          id: t.ticket_id, subject: t.subject || '', instance: t.cust_26 || '-', impacto,
+          horas: horasEnProgramacion, posibleEntrega, sinHistorico: !ultimoCambio[t.ticket_id],
+          agentes: agIds.map(id => carga[id].agent)
+        });
+      }
 
       if (grupo === 'cau' && agIds.length) {
         ticketsEnCAU.push({
@@ -1149,6 +1188,8 @@ app.get('/api/carga-agentes', async (req, res) => {
       sugerido: primero ? primero.agent : null,
       pesos: PESOS_CARGA,
       pesoProduccion: PESO_PRODUCCION,
+      umbralProgramacionHoras: UMBRAL_PROGRAMACION_HORAS,
+      ticketsProgramacion: ticketsProgramacion.sort((a, b) => b.horas - a.horas),
       periodo: { startDate, endDate },
       agentes,
       ticketsEnCAU: ticketsEnCAU.sort((a, b) => (b.estancado - a.estancado) || (b.horasEnCAU / b.meta - a.horasEnCAU / a.meta))
