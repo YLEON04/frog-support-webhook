@@ -1000,9 +1000,21 @@ const NO_SUGERIR = ['3']; // Yazmin León
 // más que su meta de resolución del contrato: Stopper 4 h · Issue 24 h · Nice To Have 72 h.
 // Nueva funcionalidad (sin SLA) se marca a partir de 72 h hábiles.
 const ESTANCADO_SIN_SLA_HORAS = 72;
+// Equidad: además de la carga actual, se toma en cuenta cuánto ha trabajado cada agente en el periodo.
+// Puntaje de asignación = carga actual + PESO_PRODUCCION × tickets con movimiento en el periodo.
+// Ejemplo: Jorge 1 pt + 5 tickets → 3.5 · Itzel 2 pts + 2 tickets → 3.0 → se sugiere Itzel.
+const PESO_PRODUCCION = 0.5;
 
 app.get('/api/carga-agentes', async (req, res) => {
   try {
+    // Periodo para medir la producción: el del filtro; si es "Todo", los últimos 7 días
+    const fechaOk = (f) => /^\d{4}-\d{2}-\d{2}$/.test(f || '');
+    let { startDate, endDate } = req.query;
+    if (!fechaOk(startDate) || !fechaOk(endDate)) {
+      const hoyMX = new Date(Date.now() - 6 * 3600000);
+      endDate = hoyMX.toISOString().slice(0, 10);
+      startDate = new Date(hoyMX.getTime() - 6 * 86400000).toISOString().slice(0, 10);
+    }
     const agentsResult = await pool.query(
       'SELECT agent_id, agent_name FROM sc_agents WHERE agent_id IN (22, 23, 17, 5, 3)'
     );
@@ -1015,7 +1027,8 @@ app.get('/api/carga-agentes', async (req, res) => {
         cau: 0, otras: 0, consultoria: 0, cliente: 0,
         stoppers: 0, rezagados: 0,
         abiertos: 0, puntos: 0,
-        estancados: 0, horasCAUtotal: 0, horasCAUmax: 0
+        estancados: 0, horasCAUtotal: 0, horasCAUmax: 0,
+        produccion: 0, cerradosPeriodo: 0
       };
     });
 
@@ -1102,21 +1115,41 @@ app.get('/api/carga-agentes', async (req, res) => {
       }
     });
 
+    // Producción: tickets con movimiento en el periodo (fecha de modificación en hora de México)
+    const estadosEsp = await getEstadosEspeciales();
+    const prod = await pool.query(`
+      SELECT DISTINCT ON (t.ticket_id) t.ticket_id, t.assigned_agent, t.status
+      FROM support_candy_tickets t
+      WHERE (t.status IS NULL OR t.status NOT IN ${SQL_SPAM_IDS})
+        AND ${CAU_AGENT_FILTER}
+        ${getDateFilter(startDate, endDate)}
+      ORDER BY t.ticket_id, t.date_updated DESC
+    `);
+    prod.rows.forEach(t => {
+      (t.assigned_agent || '').toString().split('|').map(v => v.trim()).filter(id => carga[id]).forEach(id => {
+        carga[id].produccion++;
+        if (estadosEsp.cerrado.has(String(t.status))) carga[id].cerradosPeriodo++;
+      });
+    });
+
     const agentes = Object.values(carga)
       .map(c => ({
         ...c,
+        puntajeAsignacion: Math.round((c.puntos + PESO_PRODUCCION * c.produccion) * 100) / 100,
         puntos: Math.round(c.puntos * 100) / 100,
         promedioHorasCAU: c.cau ? Math.round((c.horasCAUtotal / c.cau) * 10) / 10 : null,
         horasCAUmax: Math.round(c.horasCAUmax * 10) / 10,
         // % de sus tickets en CAU que ya pasaron su meta
         pctEstancados: c.cau ? Math.round((c.estancados / c.cau) * 100) : 0
       }))
-      .sort((a, b) => (b.asignable - a.asignable) || (a.puntos - b.puntos) || (a.cau - b.cau));
+      .sort((a, b) => (b.asignable - a.asignable) || (a.puntajeAsignacion - b.puntajeAsignacion) || (a.puntos - b.puntos));
 
     const primero = agentes.find(a => a.asignable);
     res.json({
       sugerido: primero ? primero.agent : null,
       pesos: PESOS_CARGA,
+      pesoProduccion: PESO_PRODUCCION,
+      periodo: { startDate, endDate },
       agentes,
       ticketsEnCAU: ticketsEnCAU.sort((a, b) => (b.estancado - a.estancado) || (b.horasEnCAU / b.meta - a.horasEnCAU / a.meta))
     });
